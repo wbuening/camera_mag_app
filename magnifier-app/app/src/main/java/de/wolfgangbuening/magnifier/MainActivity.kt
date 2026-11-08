@@ -3,11 +3,9 @@ package de.wolfgangbuening.magnifier
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
-import android.graphics.Paint
 import android.os.Bundle
 import android.util.Log
 import android.view.GestureDetector
@@ -35,29 +33,55 @@ import java.util.concurrent.Executors
 class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private lateinit var cameraExecutor: ExecutorService
-    private lateinit var camera: Camera
-    private var imageAnalysis: ImageAnalysis? = null
+    private var camera: Camera? = null
+    private var cameraProvider: ProcessCameraProvider? = null
+
+    @Volatile
     private var isInverted = false
+    @Volatile
     private var isLight = false
+    @Volatile
     private var currentZoomRatio = 1.0f
+    @Volatile
     private var isFrozen = false
+    @Volatile
     private var shouldResetZoom = true
+
+    // Letztes Frame – bereits rotiert; Zoom kommt von CameraX.
+    @Volatile
+    private var lastRawBitmap: Bitmap? = null
+    private var frozenBaseBitmap: Bitmap? = null
 
     private lateinit var scaleGestureDetector: ScaleGestureDetector
     private lateinit var gestureDetector: GestureDetector
 
-    // Letztes Frame – bereits gezoomt durch CameraX!
-    private var lastRawBitmap: Bitmap? = null
+    private val invertMatrix = ColorMatrix(
+        floatArrayOf(
+            -1f, 0f, 0f, 0f, 255f,
+            0f, -1f, 0f, 0f, 255f,
+            0f, 0f, -1f, 0f, 255f,
+            0f, 0f, 0f, 1f, 0f
+        )
+    )
+
+    companion object {
+        private const val REQUEST_CODE_PERMISSIONS = 10
+        private const val MIN_ZOOM = 1.0f
+        private const val MAX_ZOOM = 10.0f
+        private val REQUIRED_PERMISSIONS = arrayOf(Manifest.permission.CAMERA)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        currentZoomRatio = 1.0f
+        currentZoomRatio = MIN_ZOOM
         isFrozen = false
         shouldResetZoom = true
 
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        cameraExecutor = Executors.newSingleThreadExecutor()
 
         ViewCompat.setOnApplyWindowInsetsListener(binding.controlsLayout) { view, insets ->
             val systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
@@ -79,13 +103,8 @@ class MainActivity : AppCompatActivity() {
             this,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScale(detector: ScaleGestureDetector): Boolean {
-                    if (isFrozen) return false
-                    val newZoom = (currentZoomRatio * detector.scaleFactor).coerceIn(1.0f, 10.0f)
-                    currentZoomRatio = newZoom
-                    if (::camera.isInitialized) {
-                        camera.cameraControl.setZoomRatio(currentZoomRatio)
-                    }
-                    runOnUiThread { updateZoomUI() }
+                    val newZoom = (currentZoomRatio * detector.scaleFactor).coerceIn(MIN_ZOOM, MAX_ZOOM)
+                    applyZoom(newZoom)
                     return true
                 }
             })
@@ -98,8 +117,6 @@ class MainActivity : AppCompatActivity() {
         })
 
         setupPinchToZoom()
-
-        cameraExecutor = Executors.newSingleThreadExecutor()
     }
 
     private fun setupPinchToZoom() {
@@ -113,17 +130,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupControls() {
-        binding.zoomSlider.max = 90
+        binding.zoomSlider.max = ((MAX_ZOOM - MIN_ZOOM) * 10).toInt()
         updateZoomUI()
 
         binding.zoomSlider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                if (fromUser && !isFrozen) {
-                    currentZoomRatio = 1.0f + (progress / 10.0f)
-                    if (::camera.isInitialized) {
-                        camera.cameraControl.setZoomRatio(currentZoomRatio)
-                    }
-                    binding.updateZoomText(currentZoomRatio)
+                if (fromUser) {
+                    applyZoom(MIN_ZOOM + progress / 10.0f)
                 }
             }
             override fun onStartTrackingTouch(seekBar: SeekBar?) {}
@@ -132,14 +145,27 @@ class MainActivity : AppCompatActivity() {
 
         binding.invertToggle.setOnCheckedChangeListener { _, isChecked ->
             isInverted = isChecked
-            shouldResetZoom = false
-            startCamera()
+            applyInvertFilter()
+            if (isFrozen) {
+                // Im Freeze-Modus nur das eingefrorene Bild neu zeigen, Kamera ungebunden lassen.
+                showFrozenBitmap()
+            } else {
+                // Im Live-Modus wird Analysis nur im Invert-Modus gebraucht -> Rebind.
+                startCamera()
+            }
         }
 
         binding.lightToggle.setOnCheckedChangeListener { _, isChecked ->
             isLight = isChecked
-            applyChangeLight()
+            enableTorch(isLight)
         }
+
+        applyInvertFilter()
+    }
+
+    private fun applyInvertFilter() {
+        binding.processedImageView.colorFilter =
+            if (isInverted) ColorMatrixColorFilter(invertMatrix) else null
     }
 
     private fun ActivityMainBinding.updateZoomText(zoom: Float) {
@@ -147,15 +173,65 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateZoomUI() {
-        val progress = ((currentZoomRatio - 1.0f) * 10).toInt().coerceIn(0, 90)
+        val progress = ((currentZoomRatio - MIN_ZOOM) * 10).toInt().coerceIn(0, binding.zoomSlider.max)
         binding.zoomSlider.setProgress(progress, false)
         binding.updateZoomText(currentZoomRatio)
     }
 
-    private fun applyChangeLight() {
-        if (::camera.isInitialized && !isFrozen) {
-            camera.cameraControl.enableTorch(isLight)
+    private fun applyZoom(ratio: Float) {
+        currentZoomRatio = ratio
+        if (isFrozen) {
+            runOnUiThread {
+                showFrozenZoom()
+                updateZoomUI()
+            }
+        } else {
+            runOnUiThread {
+                camera?.let { cam ->
+                    val range = cam.cameraInfo.zoomState.value
+                    val clamped = if (range != null) {
+                        ratio.coerceIn(range.minZoomRatio, range.maxZoomRatio)
+                    } else {
+                        ratio.coerceIn(MIN_ZOOM, MAX_ZOOM)
+                    }
+                    currentZoomRatio = clamped
+                    cam.cameraControl.setZoomRatio(clamped)
+                    updateZoomUI()
+                }
+            }
         }
+    }
+
+    // Digitales Zoom auf dem eingefrorenen Bild – per ImageView-Matrix, ohne Bitmap-Kopien.
+    private fun showFrozenZoom() {
+        val base = frozenBaseBitmap ?: return
+        binding.processedImageView.setImageBitmap(base)
+        binding.processedImageView.visibility = View.VISIBLE
+        binding.viewFinder.visibility = View.INVISIBLE
+
+        val v = binding.processedImageView
+        if (currentZoomRatio <= MIN_ZOOM || v.width == 0 || v.height == 0 || v.drawable == null) {
+            v.scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+        } else {
+            v.scaleType = android.widget.ImageView.ScaleType.MATRIX
+            val sx = v.width.toFloat() / v.drawable.intrinsicWidth
+            val sy = v.height.toFloat() / v.drawable.intrinsicHeight
+            val fit = minOf(sx, sy)
+            val matrix = Matrix().apply {
+                postScale(fit * currentZoomRatio, fit * currentZoomRatio, v.width / 2f, v.height / 2f)
+            }
+            v.setImageMatrix(matrix)
+        }
+    }
+
+    private fun showFrozenBitmap() {
+        val raw = lastRawBitmap ?: return
+        frozenBaseBitmap = raw
+        showFrozenZoom()
+
+        binding.zoomSlider.isEnabled = true
+        binding.lightToggle.isEnabled = false
+        binding.invertToggle.isEnabled = true
     }
 
     private fun toggleFreeze() {
@@ -164,65 +240,62 @@ class MainActivity : AppCompatActivity() {
         isFrozen = !isFrozen
 
         if (isFrozen) {
-            // Zeige eingefrorenes Bild
-            val bitmapToDisplay = if (isInverted) invertColors(lastRawBitmap!!) else lastRawBitmap
-            binding.processedImageView.setImageBitmap(bitmapToDisplay)
-            binding.processedImageView.visibility = View.VISIBLE
-            binding.viewFinder.visibility = View.INVISIBLE
-
-            // 🔒 Deaktiviere alle Steuerelemente
-            binding.zoomSlider.isEnabled = false
-            binding.lightToggle.isEnabled = false
-            binding.invertToggle.isEnabled = false
-
+            // Kamera einfrieren: alle Use Cases unbinden, Analyzer stoppt.
+            cameraProvider?.unbindAll()
+            camera = null
+            showFrozenBitmap()
+            enableTorch(false)
         } else {
-            // 🔓 Aktiviere alle Steuerelemente
-            binding.zoomSlider.isEnabled = true
-            binding.lightToggle.isEnabled = true
-            binding.invertToggle.isEnabled = true
-
-            // Stelle Sichtbarkeit gemäß aktuellem Modus wieder her
-            if (isInverted) {
-                binding.processedImageView.visibility = View.VISIBLE
-                binding.viewFinder.visibility = View.INVISIBLE
-            } else {
-                binding.viewFinder.visibility = View.VISIBLE
-                binding.processedImageView.visibility = View.GONE
-            }
-
+            // Kamera wieder anbinden, Zoom- und Licht-Zustand erhalten.
             shouldResetZoom = false
+            binding.processedImageView.setImageBitmap(null)
             startCamera()
+        }
+    }
+
+    private fun enableTorch(on: Boolean) {
+        val cam = camera ?: return
+        if (isFrozen) return
+        try {
+            if (on && cam.cameraInfo.hasFlashUnit()) {
+                cam.cameraControl.enableTorch(true)
+            } else {
+                cam.cameraControl.enableTorch(false)
+            }
+        } catch (e: Exception) {
+            Log.w("Magnifier", "Torch unavailable", e)
         }
     }
 
     private fun startCamera() {
         if (isFrozen) return
 
-        val cameraProviderFuture = ProcessCameraProvider.Companion.getInstance(this)
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
 
         cameraProviderFuture.addListener({
-            val cameraProvider: ProcessCameraProvider = cameraProviderFuture.get()
+            val provider = cameraProviderFuture.get()
+            cameraProvider = provider
 
             val preview = Preview.Builder().build()
             preview.setSurfaceProvider(binding.viewFinder.surfaceProvider)
 
-            // 🔥 Immer ImageAnalysis – aber nur bei Bedarf UI aktualisieren
-            imageAnalysis = ImageAnalysis.Builder()
+            // ImageAnalysis liefert Frames für Freeze und Live-Invert.
+            val analysis = ImageAnalysis.Builder()
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
                 .also { analysis ->
                     analysis.setAnalyzer(cameraExecutor) { imageProxy ->
                         try {
+                            // Frame für Freeze-Aufnahme vorhalten.
                             val bitmap = imageProxyToBitmap(imageProxy)
                             val rotated = rotateBitmap(bitmap, imageProxy.imageInfo.rotationDegrees)
                             lastRawBitmap = rotated
 
-                            // Nur im Invert-Modus UI aktualisieren
+                            // Live-Invert: Frame direkt ins ImageView, Invertierung als Farbfilter.
                             if (!isFrozen && isInverted) {
-                                val inverted = invertColors(rotated)
                                 runOnUiThread {
-                                    binding.processedImageView.setImageBitmap(inverted)
+                                    binding.processedImageView.setImageBitmap(rotated)
                                 }
                             }
                         } catch (e: Exception) {
@@ -233,34 +306,33 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-            // Sichtbarkeit
-            if (isInverted) {
-                binding.viewFinder.visibility = View.INVISIBLE
-                binding.processedImageView.visibility = View.VISIBLE
-            } else {
-                binding.viewFinder.visibility = View.VISIBLE
-                binding.processedImageView.visibility = View.GONE
-            }
-
             try {
-                cameraProvider.unbindAll()
-                camera = cameraProvider.bindToLifecycle(
-                    this, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageAnalysis!!
+                provider.unbindAll()
+                camera = provider.bindToLifecycle(
+                    this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis
                 )
 
                 if (shouldResetZoom) {
-                    currentZoomRatio = 1.0f
+                    currentZoomRatio = MIN_ZOOM
                 }
-                camera.cameraControl.setZoomRatio(currentZoomRatio)
-                camera.cameraControl.enableTorch(isLight)
+                applyZoom(currentZoomRatio)
+                enableTorch(isLight)
                 shouldResetZoom = false
 
                 runOnUiThread {
+                    binding.viewFinder.visibility = View.VISIBLE
+                    if (isInverted) {
+                        // ImageView zeigt Frames mit Color-Filter (keine Frame-Kopien).
+                        binding.processedImageView.visibility = View.VISIBLE
+                    } else {
+                        binding.processedImageView.setImageBitmap(null)
+                        binding.processedImageView.visibility = View.GONE
+                    }
                     updateZoomUI()
                 }
 
             } catch (exc: Exception) {
-                Toast.makeText(this, "Camera initialization failed", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, R.string.camera_init_failed, Toast.LENGTH_SHORT).show()
                 Log.e("Magnifier", "Camera binding failed", exc)
             }
 
@@ -290,33 +362,15 @@ class MainActivity : AppCompatActivity() {
         return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
     }
 
-    private fun invertColors(bitmap: Bitmap): Bitmap {
-        val inverted = Bitmap.createBitmap(bitmap.width, bitmap.height, bitmap.config ?: Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(inverted)
-        val paint = Paint().apply {
-            colorFilter = ColorMatrixColorFilter(ColorMatrix().apply {
-                set(floatArrayOf(
-                    -1f, 0f, 0f, 0f, 255f,
-                    0f, -1f, 0f, 0f, 255f,
-                    0f, 0f, -1f, 0f, 255f,
-                    0f, 0f, 0f, 1f, 0f
-                ))
-            })
-        }
-        canvas.drawBitmap(bitmap, 0f, 0f, paint)
-        return inverted
-    }
-
     private fun allPermissionsGranted() = REQUIRED_PERMISSIONS.all {
         ContextCompat.checkSelfPermission(baseContext, it) == PackageManager.PERMISSION_GRANTED
     }
 
     override fun onResume() {
         super.onResume()
-        if (::camera.isInitialized && !isFrozen) {
-            camera.cameraControl.setZoomRatio(currentZoomRatio)
-            camera.cameraControl.enableTorch(isLight)
-        }
+        if (isFrozen) return
+        applyZoom(currentZoomRatio)
+        enableTorch(isLight)
     }
 
     override fun onDestroy() {
@@ -334,14 +388,9 @@ class MainActivity : AppCompatActivity() {
             if (allPermissionsGranted()) {
                 startCamera()
             } else {
-                Toast.makeText(this, "Camera permission is required", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, R.string.camera_permission_required, Toast.LENGTH_SHORT).show()
                 finish()
             }
         }
-    }
-
-    companion object {
-        private const val REQUEST_CODE_PERMISSIONS = 10
-        private val REQUIRED_PERMISSIONS = arrayOf(Manifest.permission.CAMERA)
     }
 }

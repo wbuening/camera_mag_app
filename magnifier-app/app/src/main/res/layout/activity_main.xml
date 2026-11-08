@@ -21,7 +21,7 @@
         android:layout_width="0dp"
         android:layout_height="0dp"
         android:visibility="gone"
-        android:scaleType="centerCrop"
+        android:scaleType="fitCenter"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
@@ -47,7 +47,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Zoom"
+                android:text="@string/zoom_label"
                 android:textColor="@android:color/white"
                 android:textSize="16sp" />
 
@@ -65,7 +65,7 @@
                 android:id="@+id/zoomText"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="1.0x"
+                android:text="@string/zoom_default"
                 android:textColor="@android:color/white"
                 android:textSize="16sp" />
 
@@ -82,7 +82,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Change Light"
+                android:text="@string/change_light_label"
                 android:textColor="@android:color/white"
                 android:textSize="16sp" />
 
@@ -109,7 +109,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Invert Colors"
+                android:text="@string/invert_colors_label"
                 android:textColor="@android:color/white"
                 android:textSize="16sp" />
 
