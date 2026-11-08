@@ -35,6 +35,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cameraExecutor: ExecutorService
     private var camera: Camera? = null
     private var cameraProvider: ProcessCameraProvider? = null
+    private var analysisUseCase: ImageAnalysis? = null
 
     @Volatile
     private var isInverted = false
@@ -150,7 +151,6 @@ class MainActivity : AppCompatActivity() {
                 // Im Freeze-Modus nur das eingefrorene Bild neu zeigen, Kamera ungebunden lassen.
                 showFrozenBitmap()
             } else {
-                // Im Live-Modus wird Analysis nur im Invert-Modus gebraucht -> Rebind.
                 startCamera()
             }
         }
@@ -240,9 +240,9 @@ class MainActivity : AppCompatActivity() {
         isFrozen = !isFrozen
 
         if (isFrozen) {
-            // Kamera einfrieren: alle Use Cases unbinden, Analyzer stoppt.
-            cameraProvider?.unbindAll()
-            camera = null
+            // Freeze: nur Preview unbinden; Analyzer läuft weiter und hält Frames vor.
+            unbindAllCamera()
+            bindAnalysisOnly()
             showFrozenBitmap()
             enableTorch(false)
         } else {
@@ -250,6 +250,24 @@ class MainActivity : AppCompatActivity() {
             shouldResetZoom = false
             binding.processedImageView.setImageBitmap(null)
             startCamera()
+        }
+    }
+
+    private fun unbindAllCamera() {
+        cameraProvider?.unbindAll()
+        camera = null
+    }
+
+    // Freeze: Analyzer bleibt gebunden und hält Frames vor, Preview wird entfernt.
+    private fun bindAnalysisOnly() {
+        val provider = cameraProvider ?: return
+        val analysis = analysisUseCase ?: return
+        try {
+            camera = provider.bindToLifecycle(
+                this, CameraSelector.DEFAULT_BACK_CAMERA, analysis
+            )
+        } catch (e: Exception) {
+            Log.e("Magnifier", "Freeze rebind failed", e)
         }
     }
 
@@ -306,8 +324,10 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
+            analysisUseCase = analysis
+
             try {
-                provider.unbindAll()
+                unbindAllCamera()
                 camera = provider.bindToLifecycle(
                     this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis
                 )
