@@ -3,6 +3,7 @@ package de.wolfgangbuening.magnifier
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
@@ -13,13 +14,13 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.WindowManager
+import android.widget.ImageView
 import android.widget.SeekBar
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.app.ActivityCompat
@@ -43,6 +44,9 @@ class MainActivity : AppCompatActivity() {
     private var isLight = false
     @Volatile
     private var currentZoomRatio = 1.0f
+    // Tatsächliche Obergrenze des Geräts; wird aus dem ZoomState aktualisiert.
+    @Volatile
+    private var maxZoomRatio = MAX_ZOOM
     @Volatile
     private var isFrozen = false
     @Volatile
@@ -104,7 +108,7 @@ class MainActivity : AppCompatActivity() {
             this,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScale(detector: ScaleGestureDetector): Boolean {
-                    val newZoom = (currentZoomRatio * detector.scaleFactor).coerceIn(MIN_ZOOM, MAX_ZOOM)
+                    val newZoom = (currentZoomRatio * detector.scaleFactor).coerceIn(MIN_ZOOM, maxZoomRatio)
                     applyZoom(newZoom)
                     return true
                 }
@@ -192,7 +196,7 @@ class MainActivity : AppCompatActivity() {
                     val clamped = if (range != null) {
                         ratio.coerceIn(range.minZoomRatio, range.maxZoomRatio)
                     } else {
-                        ratio.coerceIn(MIN_ZOOM, MAX_ZOOM)
+                        ratio.coerceIn(MIN_ZOOM, maxZoomRatio)
                     }
                     currentZoomRatio = clamped
                     cam.cameraControl.setZoomRatio(clamped)
@@ -203,24 +207,36 @@ class MainActivity : AppCompatActivity() {
     }
 
     // Digitales Zoom auf dem eingefrorenen Bild – per ImageView-Matrix, ohne Bitmap-Kopien.
+    // Ab 1x füllt das Bild den gesamten Bildschirm (CENTER_CROP-Verhalten).
     private fun showFrozenZoom() {
         val base = frozenBaseBitmap ?: return
-        binding.processedImageView.setImageBitmap(base)
-        binding.processedImageView.visibility = View.VISIBLE
+        val v = binding.processedImageView
+        v.setImageBitmap(base)
+        v.visibility = View.VISIBLE
         binding.viewFinder.visibility = View.INVISIBLE
 
-        val v = binding.processedImageView
-        if (currentZoomRatio <= MIN_ZOOM || v.width == 0 || v.height == 0 || v.drawable == null) {
-            v.scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
-        } else {
-            v.scaleType = android.widget.ImageView.ScaleType.MATRIX
-            val sx = v.width.toFloat() / v.drawable.intrinsicWidth
-            val sy = v.height.toFloat() / v.drawable.intrinsicHeight
-            val fit = minOf(sx, sy)
+        if (currentZoomRatio <= MIN_ZOOM) {
+            v.scaleType = ImageView.ScaleType.CENTER_CROP
+            return
+        }
+
+        // Zoom > 1x: Matrix so aufbauen, dass die Bildmitte auf die View-Mitte
+        // abgebildet wird. Sonst wandert das Bild bei größerem Zoom komplett
+        // vom Screen weg und es wird schwarz.
+        v.post {
+            if (v.width == 0 || v.height == 0 || base.width == 0 || base.height == 0) return@post
+            val sx = v.width.toFloat() / base.width
+            val sy = v.height.toFloat() / base.height
+            val s = maxOf(sx, sy) * currentZoomRatio
             val matrix = Matrix().apply {
-                postScale(fit * currentZoomRatio, fit * currentZoomRatio, v.width / 2f, v.height / 2f)
+                postScale(s, s)
+                postTranslate(
+                    v.width / 2f - s * base.width / 2f,
+                    v.height / 2f - s * base.height / 2f
+                )
             }
-            v.setImageMatrix(matrix)
+            v.scaleType = ImageView.ScaleType.MATRIX
+            v.imageMatrix = matrix
         }
     }
 
@@ -248,6 +264,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             // Kamera wieder anbinden, Zoom- und Licht-Zustand erhalten.
             shouldResetZoom = false
+            binding.lightToggle.isEnabled = true
             binding.processedImageView.setImageBitmap(null)
             startCamera()
         }
@@ -306,7 +323,10 @@ class MainActivity : AppCompatActivity() {
                     analysis.setAnalyzer(cameraExecutor) { imageProxy ->
                         try {
                             // Frame für Freeze-Aufnahme vorhalten.
-                            val bitmap = imageProxyToBitmap(imageProxy)
+                            // toBitmap() liefert exakte Größe (ohne Row-Padding)
+                            // und korrekte Farben; rotiert wird manuell, da
+                            // toBitmap() die Rotation NICHT anwendet.
+                            val bitmap = imageProxy.toBitmap()
                             val rotated = rotateBitmap(bitmap, imageProxy.imageInfo.rotationDegrees)
                             lastRawBitmap = rotated
 
@@ -328,9 +348,11 @@ class MainActivity : AppCompatActivity() {
 
             try {
                 unbindAllCamera()
-                camera = provider.bindToLifecycle(
+                val cam = provider.bindToLifecycle(
                     this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis
                 )
+                camera = cam
+                observeZoomRange(cam)
 
                 if (shouldResetZoom) {
                     currentZoomRatio = MIN_ZOOM
@@ -340,13 +362,18 @@ class MainActivity : AppCompatActivity() {
                 shouldResetZoom = false
 
                 runOnUiThread {
-                    binding.viewFinder.visibility = View.VISIBLE
                     if (isInverted) {
                         // ImageView zeigt Frames mit Color-Filter (keine Frame-Kopien).
+                        // CENTER_CROP füllt den Bildschirm, damit das invertierte Bild
+                        // nicht nur als Streifen in der Mitte erscheint; die Preview
+                        // wird ausgeblendet, damit keine Ränder sichtbar sind.
+                        binding.processedImageView.scaleType = ImageView.ScaleType.CENTER_CROP
                         binding.processedImageView.visibility = View.VISIBLE
+                        binding.viewFinder.visibility = View.INVISIBLE
                     } else {
                         binding.processedImageView.setImageBitmap(null)
                         binding.processedImageView.visibility = View.GONE
+                        binding.viewFinder.visibility = View.VISIBLE
                     }
                     updateZoomUI()
                 }
@@ -359,27 +386,42 @@ class MainActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
-    private fun imageProxyToBitmap(imageProxy: ImageProxy): Bitmap {
-        val planes = imageProxy.planes
-        val buffer = planes[0].buffer
-        val pixelStride = planes[0].pixelStride
-        val rowStride = planes[0].rowStride
-        val rowPadding = rowStride - pixelStride * imageProxy.width
-
-        val bitmap = Bitmap.createBitmap(
-            imageProxy.width + rowPadding / pixelStride,
-            imageProxy.height,
-            Bitmap.Config.ARGB_8888
-        )
-        buffer.rewind()
-        bitmap.copyPixelsFromBuffer(buffer)
-        return bitmap
+    // Beobachtet die tatsächliche Zoom-Grenze des Geräts (ZoomState-LiveData)
+    // und passt Slider-Max, Clamping und Zoom-Text entsprechend an.
+    private fun observeZoomRange(cam: Camera) {
+        cam.cameraInfo.getZoomState().observe(this) { state ->
+            Log.d("Magnifier", "Zoom range: ${state.minZoomRatio}x - ${state.maxZoomRatio}x")
+            maxZoomRatio = state.maxZoomRatio
+            if (currentZoomRatio > maxZoomRatio) {
+                currentZoomRatio = maxZoomRatio
+                try {
+                    cam.cameraControl.setZoomRatio(currentZoomRatio)
+                } catch (e: Exception) {
+                    Log.w("Magnifier", "Zoom clamp failed", e)
+                }
+            }
+            binding.zoomSlider.max = ((maxZoomRatio - MIN_ZOOM) * 10).toInt().coerceAtLeast(1)
+            updateZoomUI()
+        }
     }
 
     private fun rotateBitmap(bitmap: Bitmap, degrees: Int): Bitmap {
         if (degrees == 0) return bitmap
-        val matrix = Matrix().apply { postRotate(degrees.toFloat()) }
-        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        val w = bitmap.width
+        val h = bitmap.height
+        // Bei 90°/270° werden Breite und Höhe vertauscht.
+        val swap = degrees == 90 || degrees == 270
+        val newW = if (swap) h else w
+        val newH = if (swap) w else h
+
+        // Rotation um die Bildmitte: Quellbitmap mittig einzeichnen und dabei
+        // um den Mittelpunkt der Ziel-Bitmap rotieren.
+        val rotated = Bitmap.createBitmap(newW, newH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(rotated)
+        canvas.translate(newW / 2f, newH / 2f)
+        canvas.rotate(degrees.toFloat())
+        canvas.drawBitmap(bitmap, -w / 2f, -h / 2f, null)
+        return rotated
     }
 
     private fun allPermissionsGranted() = REQUIRED_PERMISSIONS.all {
