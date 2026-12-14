@@ -56,6 +56,10 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var lastRawBitmap: Bitmap? = null
     private var frozenBaseBitmap: Bitmap? = null
+    // Kamerazoom zum Zeitpunkt des Freezes; das Standbild enthält diesen Zoom
+    // bereits, daher wird im Freeze-Modus nur RELATIV dazu weitergezoomt.
+    @Volatile
+    private var frozenBaseZoom = MIN_ZOOM
 
     private lateinit var scaleGestureDetector: ScaleGestureDetector
     private lateinit var gestureDetector: GestureDetector
@@ -135,13 +139,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupControls() {
-        binding.zoomSlider.max = ((MAX_ZOOM - MIN_ZOOM) * 10).toInt()
+        updateZoomSliderMax()
         updateZoomUI()
 
         binding.zoomSlider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (fromUser) {
-                    applyZoom(MIN_ZOOM + progress / 10.0f)
+                    applyZoom(zoomSliderBase() + progress / 10.0f)
                 }
             }
             override fun onStartTrackingTouch(seekBar: SeekBar?) {}
@@ -176,20 +180,32 @@ class MainActivity : AppCompatActivity() {
         zoomText.text = String.format("%.1fx", zoom)
     }
 
+    // Basiswert des Zoom-Sliders: im Freeze der eingefrorene Kamerazoom,
+    // sonst 1.0x. Der Slider kann im Freeze nicht darunter liegen.
+    private fun zoomSliderBase() = if (isFrozen) frozenBaseZoom else MIN_ZOOM
+
+    // Setzt die Slider-Obergrenze entsprechend dem aktuellen Modus.
+    private fun updateZoomSliderMax() {
+        binding.zoomSlider.max = ((maxZoomRatio - zoomSliderBase()) * 10).toInt().coerceAtLeast(1)
+    }
+
     private fun updateZoomUI() {
-        val progress = ((currentZoomRatio - MIN_ZOOM) * 10).toInt().coerceIn(0, binding.zoomSlider.max)
+        val progress = ((currentZoomRatio - zoomSliderBase()) * 10).toInt().coerceIn(0, binding.zoomSlider.max)
         binding.zoomSlider.setProgress(progress, false)
         binding.updateZoomText(currentZoomRatio)
     }
 
     private fun applyZoom(ratio: Float) {
-        currentZoomRatio = ratio
         if (isFrozen) {
+            // Im Freeze kann nicht unter den eingefrorenen Zoom hinausgezoomt
+            // werden – das Standbild enthält diesen Zoom bereits.
+            currentZoomRatio = ratio.coerceIn(frozenBaseZoom, maxZoomRatio)
             runOnUiThread {
                 showFrozenZoom()
                 updateZoomUI()
             }
         } else {
+            currentZoomRatio = ratio
             runOnUiThread {
                 camera?.let { cam ->
                     val range = cam.cameraInfo.zoomState.value
@@ -207,7 +223,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     // Digitales Zoom auf dem eingefrorenen Bild – per ImageView-Matrix, ohne Bitmap-Kopien.
-    // Ab 1x füllt das Bild den gesamten Bildschirm (CENTER_CROP-Verhalten).
+    // Das Standbild enthält den Kamerazoom vom Freeze-Moment bereits; angewendet wird
+    // daher nur der relative Aufschlag currentZoomRatio / frozenBaseZoom.
     private fun showFrozenZoom() {
         val base = frozenBaseBitmap ?: return
         val v = binding.processedImageView
@@ -215,19 +232,21 @@ class MainActivity : AppCompatActivity() {
         v.visibility = View.VISIBLE
         binding.viewFinder.visibility = View.INVISIBLE
 
-        if (currentZoomRatio <= MIN_ZOOM) {
+        val factor = currentZoomRatio / frozenBaseZoom
+        if (factor <= 1.0f) {
+            // Kein Aufschlag ab Freeze-Moment: Bild randlos angezeigt.
             v.scaleType = ImageView.ScaleType.CENTER_CROP
             return
         }
 
-        // Zoom > 1x: Matrix so aufbauen, dass die Bildmitte auf die View-Mitte
-        // abgebildet wird. Sonst wandert das Bild bei größerem Zoom komplett
-        // vom Screen weg und es wird schwarz.
+        // Aufschlag > 1x: Matrix so aufbauen, dass die Bildmitte auf die View-Mitte
+        // abgebildet wird. Sonst wandert das Bild beim Zoomen komplett vom Screen
+        // weg und es wird schwarz.
         v.post {
             if (v.width == 0 || v.height == 0 || base.width == 0 || base.height == 0) return@post
             val sx = v.width.toFloat() / base.width
             val sy = v.height.toFloat() / base.height
-            val s = maxOf(sx, sy) * currentZoomRatio
+            val s = maxOf(sx, sy) * factor
             val matrix = Matrix().apply {
                 postScale(s, s)
                 postTranslate(
@@ -257,6 +276,9 @@ class MainActivity : AppCompatActivity() {
 
         if (isFrozen) {
             // Freeze: nur Preview unbinden; Analyzer läuft weiter und hält Frames vor.
+            // Kamerazoom als Referenz sichern – das Standbild enthält ihn bereits.
+            frozenBaseZoom = currentZoomRatio
+            updateZoomSliderMax()
             unbindAllCamera()
             bindAnalysisOnly()
             showFrozenBitmap()
@@ -264,6 +286,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             // Kamera wieder anbinden, Zoom- und Licht-Zustand erhalten.
             shouldResetZoom = false
+            updateZoomSliderMax()
             binding.lightToggle.isEnabled = true
             binding.processedImageView.setImageBitmap(null)
             startCamera()
@@ -400,7 +423,7 @@ class MainActivity : AppCompatActivity() {
                     Log.w("Magnifier", "Zoom clamp failed", e)
                 }
             }
-            binding.zoomSlider.max = ((maxZoomRatio - MIN_ZOOM) * 10).toInt().coerceAtLeast(1)
+            updateZoomSliderMax()
             updateZoomUI()
         }
     }
