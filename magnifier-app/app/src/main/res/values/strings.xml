@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">Magnifier</string>
+    <string name="app_name">Lesebrille</string>
     <string name="zoom_label">Zoom</string>
     <string name="zoom_default">1.0x</string>
     <string name="change_light_label">Beleuchtung</string>
