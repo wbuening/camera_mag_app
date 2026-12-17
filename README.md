@@ -9,8 +9,10 @@ A simple Android camera magnifier app with inverted color filter support. This a
 - **Freeze Frame**: Double-tap to freeze the current frame; zoom and invert it without live camera load
 - **Inverted Color Filter**: Toggle to invert colors for better contrast and visibility (applied as a color filter, no per-frame copies)
 - **Torch Control**: Toggle the flash light for better illumination
+- **State Persistence**: Zoom, freeze, invert and torch state survive screen rotation (ViewModel)
 - **Clean UI**: Minimalist dark theme with intuitive controls at the bottom of the screen
 - **Portrait and Landscape**: Dedicated layouts for both orientations
+- **Localization**: German (default) UI strings, extensible via `values-<lang>/strings.xml`
 
 ## Requirements
 
@@ -52,16 +54,46 @@ magnifier-app/
 ├── app/
 │   ├── src/main/
 │   │   ├── java/de/wolfgangbuening/magnifier/
-│   │   │   └── MainActivity.kt       # Main app logic
+│   │   │   ├── MainActivity.kt         # UI & camera orchestration
+│   │   │   ├── MainViewModel.kt        # State: zoom, freeze, invert, torch
+│   │   │   ├── ZoomLogic.kt            # Pure zoom math (unit-testable)
+│   │   │   ├── BitmapUtils.kt          # Bitmap rotation helper
+│   │   │   └── ...
 │   │   ├── res/
 │   │   │   ├── layout/
-│   │   │   │   └── activity_main.xml # UI layout
-│   │   │   ├── values/              # Colors, strings, themes
-│   │   │   └── drawable/            # App icons
-│   │   └── AndroidManifest.xml      # App configuration
-│   └── build.gradle.kts             # App-level build config
-├── build.gradle.kts                 # Project-level build config
-└── settings.gradle.kts              # Gradle settings
+│   │   │   │   └── activity_main.xml   # UI layout
+│   │   │   ├── layout-land/            # Landscape variant
+│   │   │   ├── values/                 # Colors, strings (German), themes
+│   │   │   └── drawable/               # App icons
+│   │   └── AndroidManifest.xml         # App configuration
+│   ├── src/test/
+│   │   └── java/de/wolfgangbuening/magnifier/
+│   │       └── ZoomLogicTest.kt        # Unit tests for zoom logic
+│   └── build.gradle.kts                # App-level build config (R8 enabled)
+├── build.gradle.kts                    # Project-level build config
+└── settings.gradle.kts                 # Gradle settings
+```
+
+### Release signing (optional)
+
+The release build is minified (R8). For store publication, create a
+`keystore.properties` file in the `magnifier-app/` directory (never commit it –
+`*.keystore`/`*.jks` are gitignored):
+
+```properties
+storeFile=PFAD/ZUM/RELEASE.KEYSTORE
+storePassword=...
+keyAlias=...
+keyPassword=...
+```
+
+Without that file, release builds are signed with the debug keystore (tests only!).
+
+### Running the tests
+
+```bash
+./gradlew test          # Unit tests (ZoomLogic)
+./gradlew assembleRelease   # R8-minified release build
 ```
 
 ## Technical Details

@@ -2,8 +2,6 @@ package de.wolfgangbuening.magnifier
 
 import android.Manifest
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
@@ -17,6 +15,7 @@ import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.SeekBar
 import android.widget.Toast
+import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
@@ -38,28 +37,9 @@ class MainActivity : AppCompatActivity() {
     private var cameraProvider: ProcessCameraProvider? = null
     private var analysisUseCase: ImageAnalysis? = null
 
-    @Volatile
-    private var isInverted = false
-    @Volatile
-    private var isLight = false
-    @Volatile
-    private var currentZoomRatio = 1.0f
-    // Tatsächliche Obergrenze des Geräts; wird aus dem ZoomState aktualisiert.
-    @Volatile
-    private var maxZoomRatio = MAX_ZOOM
-    @Volatile
-    private var isFrozen = false
-    @Volatile
-    private var shouldResetZoom = true
-
-    // Letztes Frame – bereits rotiert; Zoom kommt von CameraX.
-    @Volatile
-    private var lastRawBitmap: Bitmap? = null
-    private var frozenBaseBitmap: Bitmap? = null
-    // Kamerazoom zum Zeitpunkt des Freezes; das Standbild enthält diesen Zoom
-    // bereits, daher wird im Freeze-Modus nur RELATIV dazu weitergezoomt.
-    @Volatile
-    private var frozenBaseZoom = MIN_ZOOM
+    // Zustand (Zoom, Freeze, Filter, Licht) lebt im ViewModel und übersteht
+    // damit auch die Activity-Recreation bei Rotation.
+    private val viewModel: MainViewModel by viewModels()
 
     private lateinit var scaleGestureDetector: ScaleGestureDetector
     private lateinit var gestureDetector: GestureDetector
@@ -75,17 +55,11 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val REQUEST_CODE_PERMISSIONS = 10
-        private const val MIN_ZOOM = 1.0f
-        private const val MAX_ZOOM = 10.0f
         private val REQUIRED_PERMISSIONS = arrayOf(Manifest.permission.CAMERA)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        currentZoomRatio = MIN_ZOOM
-        isFrozen = false
-        shouldResetZoom = true
 
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
@@ -98,21 +72,24 @@ class MainActivity : AppCompatActivity() {
             insets
         }
 
-        if (allPermissionsGranted()) {
-            startCamera()
-        } else {
-            ActivityCompat.requestPermissions(this, REQUIRED_PERMISSIONS, REQUEST_CODE_PERMISSIONS)
-        }
-
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
+        // Zustände aus dem ViewModel in die UI übernehmen, BEVOR die Listener
+        // registriert werden – sonst würde das Setzen der Switch-States
+        // direkt Kamera-Logik auslösen.
+        binding.lightToggle.isChecked = viewModel.isLight
+        binding.invertToggle.isChecked = viewModel.isInverted
         setupControls()
 
         scaleGestureDetector = ScaleGestureDetector(
             this,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScale(detector: ScaleGestureDetector): Boolean {
-                    val newZoom = (currentZoomRatio * detector.scaleFactor).coerceIn(MIN_ZOOM, maxZoomRatio)
+                    val newZoom = ZoomLogic.clamp(
+                        viewModel.currentZoomRatio * detector.scaleFactor,
+                        ZoomLogic.MIN_ZOOM,
+                        viewModel.maxZoomRatio
+                    )
                     applyZoom(newZoom)
                     return true
                 }
@@ -126,6 +103,24 @@ class MainActivity : AppCompatActivity() {
         })
 
         setupPinchToZoom()
+
+        initCameraForState()
+    }
+
+    // ---------------- Kamera-Setup ----------------
+
+    private fun initCameraForState() {
+        if (!allPermissionsGranted()) {
+            ActivityCompat.requestPermissions(this, REQUIRED_PERMISSIONS, REQUEST_CODE_PERMISSIONS)
+            return
+        }
+        if (viewModel.isFrozen) {
+            // Nach Activity-Recreation im Freeze-Modus: Analyzer neu binden und
+            // das im ViewModel überstandene Standbild wieder anzeigen.
+            initCameraForFreeze()
+        } else {
+            startCamera()
+        }
     }
 
     private fun setupPinchToZoom() {
@@ -153,9 +148,9 @@ class MainActivity : AppCompatActivity() {
         })
 
         binding.invertToggle.setOnCheckedChangeListener { _, isChecked ->
-            isInverted = isChecked
+            viewModel.isInverted = isChecked
             applyInvertFilter()
-            if (isFrozen) {
+            if (viewModel.isFrozen) {
                 // Im Freeze-Modus nur das eingefrorene Bild neu zeigen, Kamera ungebunden lassen.
                 showFrozenBitmap()
             } else {
@@ -164,8 +159,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.lightToggle.setOnCheckedChangeListener { _, isChecked ->
-            isLight = isChecked
-            enableTorch(isLight)
+            viewModel.isLight = isChecked
+            enableTorch(viewModel.isLight)
         }
 
         applyInvertFilter()
@@ -173,7 +168,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyInvertFilter() {
         binding.processedImageView.colorFilter =
-            if (isInverted) ColorMatrixColorFilter(invertMatrix) else null
+            if (viewModel.isInverted) ColorMatrixColorFilter(invertMatrix) else null
     }
 
     private fun ActivityMainBinding.updateZoomText(zoom: Float) {
@@ -182,39 +177,45 @@ class MainActivity : AppCompatActivity() {
 
     // Basiswert des Zoom-Sliders: im Freeze der eingefrorene Kamerazoom,
     // sonst 1.0x. Der Slider kann im Freeze nicht darunter liegen.
-    private fun zoomSliderBase() = if (isFrozen) frozenBaseZoom else MIN_ZOOM
+    private fun zoomSliderBase() =
+        if (viewModel.isFrozen) viewModel.frozenBaseZoom else ZoomLogic.MIN_ZOOM
 
     // Setzt die Slider-Obergrenze entsprechend dem aktuellen Modus.
     private fun updateZoomSliderMax() {
-        binding.zoomSlider.max = ((maxZoomRatio - zoomSliderBase()) * 10).toInt().coerceAtLeast(1)
+        binding.zoomSlider.max =
+            ZoomLogic.sliderMax(viewModel.maxZoomRatio, zoomSliderBase())
     }
 
     private fun updateZoomUI() {
-        val progress = ((currentZoomRatio - zoomSliderBase()) * 10).toInt().coerceIn(0, binding.zoomSlider.max)
+        val progress = ZoomLogic.sliderProgress(
+            viewModel.currentZoomRatio, zoomSliderBase()
+        ).coerceIn(0, binding.zoomSlider.max)
         binding.zoomSlider.setProgress(progress, false)
-        binding.updateZoomText(currentZoomRatio)
+        binding.updateZoomText(viewModel.currentZoomRatio)
     }
 
     private fun applyZoom(ratio: Float) {
-        if (isFrozen) {
+        if (viewModel.isFrozen) {
             // Im Freeze kann nicht unter den eingefrorenen Zoom hinausgezoomt
             // werden – das Standbild enthält diesen Zoom bereits.
-            currentZoomRatio = ratio.coerceIn(frozenBaseZoom, maxZoomRatio)
+            viewModel.currentZoomRatio = ZoomLogic.clamp(
+                ratio, viewModel.frozenBaseZoom, viewModel.maxZoomRatio
+            )
             runOnUiThread {
                 showFrozenZoom()
                 updateZoomUI()
             }
         } else {
-            currentZoomRatio = ratio
+            viewModel.currentZoomRatio = ratio
             runOnUiThread {
                 camera?.let { cam ->
                     val range = cam.cameraInfo.zoomState.value
                     val clamped = if (range != null) {
-                        ratio.coerceIn(range.minZoomRatio, range.maxZoomRatio)
+                        ZoomLogic.clamp(ratio, range.minZoomRatio, range.maxZoomRatio)
                     } else {
-                        ratio.coerceIn(MIN_ZOOM, maxZoomRatio)
+                        ZoomLogic.clamp(ratio, ZoomLogic.MIN_ZOOM, viewModel.maxZoomRatio)
                     }
-                    currentZoomRatio = clamped
+                    viewModel.currentZoomRatio = clamped
                     cam.cameraControl.setZoomRatio(clamped)
                     updateZoomUI()
                 }
@@ -226,13 +227,15 @@ class MainActivity : AppCompatActivity() {
     // Das Standbild enthält den Kamerazoom vom Freeze-Moment bereits; angewendet wird
     // daher nur der relative Aufschlag currentZoomRatio / frozenBaseZoom.
     private fun showFrozenZoom() {
-        val base = frozenBaseBitmap ?: return
+        val base = viewModel.frozenBaseBitmap ?: return
         val v = binding.processedImageView
         v.setImageBitmap(base)
         v.visibility = View.VISIBLE
         binding.viewFinder.visibility = View.INVISIBLE
 
-        val factor = currentZoomRatio / frozenBaseZoom
+        val factor = ZoomLogic.frozenFactor(
+            viewModel.currentZoomRatio, viewModel.frozenBaseZoom
+        )
         if (factor <= 1.0f) {
             // Kein Aufschlag ab Freeze-Moment: Bild randlos angezeigt.
             v.scaleType = ImageView.ScaleType.CENTER_CROP
@@ -260,8 +263,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showFrozenBitmap() {
-        val raw = lastRawBitmap ?: return
-        frozenBaseBitmap = raw
+        val raw = viewModel.lastRawBitmap ?: return
+        viewModel.frozenBaseBitmap = raw
         showFrozenZoom()
 
         binding.zoomSlider.isEnabled = true
@@ -270,14 +273,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toggleFreeze() {
-        if (lastRawBitmap == null) return
+        if (viewModel.lastRawBitmap == null) return
 
-        isFrozen = !isFrozen
+        viewModel.isFrozen = !viewModel.isFrozen
 
-        if (isFrozen) {
+        if (viewModel.isFrozen) {
             // Freeze: nur Preview unbinden; Analyzer läuft weiter und hält Frames vor.
             // Kamerazoom als Referenz sichern – das Standbild enthält ihn bereits.
-            frozenBaseZoom = currentZoomRatio
+            viewModel.frozenBaseZoom = viewModel.currentZoomRatio
             updateZoomSliderMax()
             unbindAllCamera()
             bindAnalysisOnly()
@@ -285,7 +288,7 @@ class MainActivity : AppCompatActivity() {
             enableTorch(false)
         } else {
             // Kamera wieder anbinden, Zoom- und Licht-Zustand erhalten.
-            shouldResetZoom = false
+            viewModel.shouldResetZoom = false
             updateZoomSliderMax()
             binding.lightToggle.isEnabled = true
             binding.processedImageView.setImageBitmap(null)
@@ -313,7 +316,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun enableTorch(on: Boolean) {
         val cam = camera ?: return
-        if (isFrozen) return
+        if (viewModel.isFrozen) return
         try {
             if (on && cam.cameraInfo.hasFlashUnit()) {
                 cam.cameraControl.enableTorch(true)
@@ -325,8 +328,66 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Kamera + Analyzer neu aufbauen, wenn die Activity im Freeze-Modus
+    // recreatet (z. B. Rotation): Standbild kommt aus dem ViewModel.
+    private fun initCameraForFreeze() {
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
+        cameraProviderFuture.addListener({
+            try {
+                val provider = cameraProviderFuture.get()
+                cameraProvider = provider
+                analysisUseCase = buildAnalysis()
+                unbindAllCamera()
+                camera = provider.bindToLifecycle(
+                    this, CameraSelector.DEFAULT_BACK_CAMERA, analysisUseCase
+                )
+                runOnUiThread {
+                    updateZoomSliderMax()
+                    if (viewModel.frozenBaseBitmap != null) {
+                        showFrozenBitmap()
+                    }
+                    updateZoomUI()
+                }
+            } catch (e: Exception) {
+                Toast.makeText(this, R.string.camera_init_failed, Toast.LENGTH_SHORT).show()
+                Log.e("Magnifier", "Freeze re-init failed", e)
+            }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    // Baut den ImageAnalysis-UseCase (Frames für Freeze und Live-Invert).
+    private fun buildAnalysis(): ImageAnalysis =
+        ImageAnalysis.Builder()
+            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .build()
+            .also { analysis ->
+                analysis.setAnalyzer(cameraExecutor) { imageProxy ->
+                    try {
+                        // Frame für Freeze-Aufnahme vorhalten.
+                        // toBitmap() liefert exakte Größe (ohne Row-Padding)
+                        // und korrekte Farben; rotiert wird manuell, da
+                        // toBitmap() die Rotation NICHT anwendet.
+                        val bitmap = imageProxy.toBitmap()
+                        val rotated = BitmapUtils.rotate(bitmap, imageProxy.imageInfo.rotationDegrees)
+                        viewModel.lastRawBitmap = rotated
+
+                        // Live-Invert: Frame direkt ins ImageView, Invertierung als Farbfilter.
+                        if (!viewModel.isFrozen && viewModel.isInverted) {
+                            runOnUiThread {
+                                binding.processedImageView.setImageBitmap(rotated)
+                            }
+                        }
+                    } catch (e: Exception) {
+                        Log.e("Magnifier", "Frame processing failed", e)
+                    } finally {
+                        imageProxy.close()
+                    }
+                }
+            }
+
     private fun startCamera() {
-        if (isFrozen) return
+        if (viewModel.isFrozen) return
 
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
 
@@ -337,36 +398,7 @@ class MainActivity : AppCompatActivity() {
             val preview = Preview.Builder().build()
             preview.setSurfaceProvider(binding.viewFinder.surfaceProvider)
 
-            // ImageAnalysis liefert Frames für Freeze und Live-Invert.
-            val analysis = ImageAnalysis.Builder()
-                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .build()
-                .also { analysis ->
-                    analysis.setAnalyzer(cameraExecutor) { imageProxy ->
-                        try {
-                            // Frame für Freeze-Aufnahme vorhalten.
-                            // toBitmap() liefert exakte Größe (ohne Row-Padding)
-                            // und korrekte Farben; rotiert wird manuell, da
-                            // toBitmap() die Rotation NICHT anwendet.
-                            val bitmap = imageProxy.toBitmap()
-                            val rotated = rotateBitmap(bitmap, imageProxy.imageInfo.rotationDegrees)
-                            lastRawBitmap = rotated
-
-                            // Live-Invert: Frame direkt ins ImageView, Invertierung als Farbfilter.
-                            if (!isFrozen && isInverted) {
-                                runOnUiThread {
-                                    binding.processedImageView.setImageBitmap(rotated)
-                                }
-                            }
-                        } catch (e: Exception) {
-                            Log.e("Magnifier", "Frame processing failed", e)
-                        } finally {
-                            imageProxy.close()
-                        }
-                    }
-                }
-
+            val analysis = buildAnalysis()
             analysisUseCase = analysis
 
             try {
@@ -377,15 +409,15 @@ class MainActivity : AppCompatActivity() {
                 camera = cam
                 observeZoomRange(cam)
 
-                if (shouldResetZoom) {
-                    currentZoomRatio = MIN_ZOOM
+                if (viewModel.shouldResetZoom) {
+                    viewModel.currentZoomRatio = ZoomLogic.MIN_ZOOM
                 }
-                applyZoom(currentZoomRatio)
-                enableTorch(isLight)
-                shouldResetZoom = false
+                applyZoom(viewModel.currentZoomRatio)
+                enableTorch(viewModel.isLight)
+                viewModel.shouldResetZoom = false
 
                 runOnUiThread {
-                    if (isInverted) {
+                    if (viewModel.isInverted) {
                         // ImageView zeigt Frames mit Color-Filter (keine Frame-Kopien).
                         // CENTER_CROP füllt den Bildschirm, damit das invertierte Bild
                         // nicht nur als Streifen in der Mitte erscheint; die Preview
@@ -414,11 +446,11 @@ class MainActivity : AppCompatActivity() {
     private fun observeZoomRange(cam: Camera) {
         cam.cameraInfo.getZoomState().observe(this) { state ->
             Log.d("Magnifier", "Zoom range: ${state.minZoomRatio}x - ${state.maxZoomRatio}x")
-            maxZoomRatio = state.maxZoomRatio
-            if (currentZoomRatio > maxZoomRatio) {
-                currentZoomRatio = maxZoomRatio
+            viewModel.maxZoomRatio = state.maxZoomRatio
+            if (viewModel.currentZoomRatio > viewModel.maxZoomRatio) {
+                viewModel.currentZoomRatio = viewModel.maxZoomRatio
                 try {
-                    cam.cameraControl.setZoomRatio(currentZoomRatio)
+                    cam.cameraControl.setZoomRatio(viewModel.currentZoomRatio)
                 } catch (e: Exception) {
                     Log.w("Magnifier", "Zoom clamp failed", e)
                 }
@@ -428,34 +460,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun rotateBitmap(bitmap: Bitmap, degrees: Int): Bitmap {
-        if (degrees == 0) return bitmap
-        val w = bitmap.width
-        val h = bitmap.height
-        // Bei 90°/270° werden Breite und Höhe vertauscht.
-        val swap = degrees == 90 || degrees == 270
-        val newW = if (swap) h else w
-        val newH = if (swap) w else h
-
-        // Rotation um die Bildmitte: Quellbitmap mittig einzeichnen und dabei
-        // um den Mittelpunkt der Ziel-Bitmap rotieren.
-        val rotated = Bitmap.createBitmap(newW, newH, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(rotated)
-        canvas.translate(newW / 2f, newH / 2f)
-        canvas.rotate(degrees.toFloat())
-        canvas.drawBitmap(bitmap, -w / 2f, -h / 2f, null)
-        return rotated
-    }
-
     private fun allPermissionsGranted() = REQUIRED_PERMISSIONS.all {
         ContextCompat.checkSelfPermission(baseContext, it) == PackageManager.PERMISSION_GRANTED
     }
 
     override fun onResume() {
         super.onResume()
-        if (isFrozen) return
-        applyZoom(currentZoomRatio)
-        enableTorch(isLight)
+        if (viewModel.isFrozen) return
+        applyZoom(viewModel.currentZoomRatio)
+        enableTorch(viewModel.isLight)
     }
 
     override fun onDestroy() {
