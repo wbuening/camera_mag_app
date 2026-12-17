@@ -2,8 +2,8 @@
     <string name="app_name">Magnifier</string>
     <string name="zoom_label">Zoom</string>
     <string name="zoom_default">1.0x</string>
-    <string name="change_light_label">Change Light</string>
-    <string name="invert_colors_label">Invert Colors</string>
-    <string name="camera_permission_required">Camera permission is required</string>
-    <string name="camera_init_failed">Camera initialization failed</string>
+    <string name="change_light_label">Beleuchtung</string>
+    <string name="invert_colors_label">Farben invertieren</string>
+    <string name="camera_permission_required">Kameraberechtigung wird benötigt</string>
+    <string name="camera_init_failed">Kamera-Initialisierung fehlgeschlagen</string>
 </resources>

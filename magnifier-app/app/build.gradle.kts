@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -19,12 +21,37 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // R8/Proguard aktiviert. Der Projektcode reflektiert nichts,
+            // daher sind keine zusätzlichen Keep-Regeln nötig.
+            isMinifyEnabled = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("debug")
+
+            // Optionale Release-Signierung: Eine Datei keystore.properties
+            // (NICHT ins Repo einchecken, *.keystore/*.jks sind bereits in
+            // .gitignore) im Projekt-Root-Verzeichnis anlegen:
+            //   storeFile=PFAD/ZUM/RELEASE.KEYSTORE
+            //   storePassword=...
+            //   keyAlias=...
+            //   keyPassword=...
+            // Ohne diese Datei wird der Release-Build mit dem Debug-Keystore
+            // signiert (nur für Tests/Interne Nutzung!).
+            val keystoreProps = rootProject.file("keystore.properties")
+            if (keystoreProps.exists()) {
+                val props = Properties()
+                keystoreProps.inputStream().use { props.load(it) }
+                signingConfigs.create("release") {
+                    storeFile = rootProject.file(props.getProperty("storeFile"))
+                    storePassword = props.getProperty("storePassword")
+                    keyAlias = props.getProperty("keyAlias")
+                    keyPassword = props.getProperty("keyPassword")
+                }
+                signingConfig = signingConfigs.getByName("release")
+            } else {
+                signingConfig = signingConfigs.getByName("debug")
+            }
         }
     }
     compileOptions {
@@ -42,7 +69,10 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.9.2")
-    implementation("androidx.activity:activity-compose:1.10.1")
+    // ViewModel für zustandserhaltende App-Logik (Zoom, Freeze, Filter, Licht).
+    implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.9.2")
+    // Stellt den viewModels()-Delegate für AppCompatActivity bereit.
+    implementation("androidx.activity:activity-ktx:1.10.1")
     implementation("androidx.appcompat:appcompat:1.7.1")
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.constraintlayout:constraintlayout:2.2.1")
