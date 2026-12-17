@@ -4,12 +4,49 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+
+    <!-- Linkes Brillenglas (weißer Rahmen) -->
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M54,54m-20,0a20,20 0,1 1,40 0a20,20 0,1 1,-40 0" />
+        android:pathData="M38,44m-10,0a10,10 0,1 1,20 0a10,10 0,1 1,-20 0"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.5" />
+
+    <!-- Bügel links -->
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M68,68 L78,78"
-        android:strokeWidth="4"
-        android:strokeColor="#FFFFFF" />
+        android:pathData="M28,42L24.5,39.5"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round" />
+
+    <!-- Steg zwischen den Gläsern -->
+    <path
+        android:pathData="M48,42Q53.5,36 59,42"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round" />
+
+    <!-- Rechtes Glas = Lupenring: dezente Glasfüllung -->
+    <path
+        android:fillColor="#554FC3F7"
+        android:pathData="M71,45m-8.5,0a8.5,8.5 0,1 1,17 0a8.5,8.5 0,1 1,-17 0" />
+
+    <!-- Lupenring (Akzentblau) -->
+    <path
+        android:pathData="M71,45m-12,0a12,12 0,1 1,24 0a12,12 0,1 1,-24 0"
+        android:strokeColor="#4FC3F7"
+        android:strokeWidth="4" />
+
+    <!-- Glanzlicht im Lupenglas -->
+    <path
+        android:pathData="M65,40q3,-3.5 7.5,-1.5"
+        android:strokeColor="#B3E5FC"
+        android:strokeWidth="2"
+        android:strokeLineCap="round" />
+
+    <!-- Lupengriff, diagonal nach unten rechts -->
+    <path
+        android:pathData="M79.5,53.5L85.5,60.5"
+        android:strokeColor="#4FC3F7"
+        android:strokeWidth="4.5"
+        android:strokeLineCap="round" />
 </vector>
